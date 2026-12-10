@@ -381,6 +381,7 @@ func TestConsistentFakeClientRecoversAfterInformerRemove(t *testing.T) {
 
 		oldInformer := fc.currentInformer()
 		g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+		oldInformer.stopNow()
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
@@ -418,6 +419,7 @@ func TestConsistentFakeClientRecoversAfterInformerRemoveWithPendingDelete(t *tes
 
 		oldInformer := fc.currentInformer()
 		g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+		oldInformer.stopNow()
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
@@ -456,6 +458,7 @@ func TestConsistentFakeClientRepeatedInformerRemovals(t *testing.T) {
 
 			oldInformer := fc.currentInformer()
 			g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+			oldInformer.stopNow()
 
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			result := &appsv1.Deployment{}
@@ -495,7 +498,9 @@ func TestConsistentFakeClientConcurrentWriteDuringInformerRegistration(t *testin
 
 		first := &appsv1.Deployment{Name: "first", Namespace: "default", UID: "first-uid"}
 		g.Expect(c.Create(t.Context(), first)).To(Succeed())
+		oldInformer := fc.currentInformer()
 		g.Expect(fc.RemoveInformer(t.Context(), first)).To(Succeed())
+		oldInformer.stopNow()
 
 		getInformerStarted := make(chan struct{})
 		releaseGetInformer := make(chan struct{})
@@ -536,6 +541,105 @@ func TestConsistentFakeClientConcurrentWriteDuringInformerRegistration(t *testin
 		defer readCancel()
 		result := &appsv1.Deployment{}
 		g.Expect(c.Get(readCtx, client.ObjectKeyFromObject(second), result)).To(Succeed())
+	})
+}
+
+func TestConsistentFakeClientWaitsForAsynchronousInformerStop(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		fc := newFakeCache()
+		c := newConsistentFakeClientWithCache(t, writebarrier.NewWriteBarrier(), fc)
+		synctest.Wait()
+
+		first := &appsv1.Deployment{Name: "first", Namespace: "default", UID: "first-uid"}
+		g.Expect(c.Create(t.Context(), first)).To(Succeed())
+		time.Sleep(watchDelay)
+		synctest.Wait()
+
+		oldInformer := fc.currentInformer()
+		g.Expect(fc.RemoveInformer(t.Context(), first)).To(Succeed())
+
+		second := &appsv1.Deployment{Name: "second", Namespace: "default", UID: "second-uid"}
+		g.Expect(c.Create(t.Context(), second)).To(Succeed())
+
+		readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer readCancel()
+		result := &appsv1.Deployment{}
+		readResult := make(chan error, 1)
+		go func() {
+			readResult <- c.Get(readCtx, client.ObjectKeyFromObject(second), result)
+		}()
+		synctest.Wait()
+		g.Expect(readResult).NotTo(Receive())
+
+		// RemoveInformer has requested the stop, but IsStopped is still false.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		g.Expect(readResult).NotTo(Receive(), "a requested stop must not reset the waiter before IsStopped is true")
+
+		oldInformer.finishStop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		g.Expect(readResult).To(Receive(BeNil()))
+		g.Expect(result.GetName()).To(Equal(second.GetName()))
+
+		newInformer := fc.currentInformer()
+		g.Expect(newInformer).NotTo(BeIdenticalTo(oldInformer))
+		g.Expect(newInformer.numHandlers()).To(Equal(1), "handler was not registered on the new informer")
+
+		// Let events scheduled for the removed informer expire.
+		time.Sleep(watchDelay)
+		synctest.Wait()
+	})
+}
+
+func TestConsistentFakeClientWaitsForAsynchronousInformerStopWithPendingDelete(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		fc := newFakeCache()
+		c := newConsistentFakeClientWithCache(t, writebarrier.NewWriteBarrier(), fc)
+		synctest.Wait()
+
+		deployment := &appsv1.Deployment{Name: "test", Namespace: "default", UID: "test-uid"}
+		g.Expect(c.Create(t.Context(), deployment)).To(Succeed())
+		time.Sleep(watchDelay)
+		synctest.Wait()
+
+		oldInformer := fc.currentInformer()
+		g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+		g.Expect(c.Delete(t.Context(), deployment)).To(Succeed())
+
+		readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer readCancel()
+		readResult := make(chan error, 1)
+		go func() {
+			readResult <- c.Get(readCtx, client.ObjectKeyFromObject(deployment), &appsv1.Deployment{})
+		}()
+		synctest.Wait()
+		g.Expect(readResult).NotTo(Receive())
+
+		time.Sleep(time.Second)
+		synctest.Wait()
+		g.Expect(readResult).NotTo(Receive(), "a requested stop must not reset the pending-delete waiter before IsStopped is true")
+
+		oldInformer.finishStop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		var readErr error
+		g.Expect(readResult).To(Receive(&readErr))
+		g.Expect(apierrors.IsNotFound(readErr)).To(BeTrue(), "expected NotFound after delete, got: %v", readErr)
+
+		newInformer := fc.currentInformer()
+		g.Expect(newInformer).NotTo(BeIdenticalTo(oldInformer))
+		g.Expect(newInformer.numHandlers()).To(Equal(1), "handler was not registered on the new informer")
+
+		// Let events scheduled for the removed informer expire.
+		time.Sleep(watchDelay)
+		synctest.Wait()
 	})
 }
 
@@ -765,12 +869,14 @@ type fakeCache struct {
 
 	mu              sync.Mutex
 	informer        *fakeInformer
+	active          bool
 	getInformerHook func()
 }
 
 func newFakeCache() *fakeCache {
 	return &fakeCache{
 		informer: &fakeInformer{},
+		active:   true,
 	}
 }
 
@@ -784,8 +890,9 @@ func (c *fakeCache) GetInformer(ctx context.Context, obj cacheapi.Object, opts .
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.informer == nil || c.informer.IsStopped() {
+	if !c.active || c.informer == nil || c.informer.IsStopped() {
 		c.informer = &fakeInformer{}
+		c.active = true
 	}
 	return c.informer, nil
 }
@@ -794,9 +901,11 @@ func (c *fakeCache) RemoveInformer(ctx context.Context, obj cacheapi.Object) err
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.informer != nil {
-		c.informer.stop()
+		// Removal requests the stop; the informer only reports IsStopped == true
+		// once its run loop exits, matching client-go's asynchronous shutdown.
+		c.informer.requestStop()
 	}
-	c.informer = nil
+	c.active = false
 	return nil
 }
 
@@ -936,10 +1045,23 @@ func (i *fakeInformer) IsStopped() bool {
 	return i.stopped
 }
 
-func (i *fakeInformer) stop() {
+func (i *fakeInformer) requestStop() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.stopped = false
+}
+
+func (i *fakeInformer) finishStop() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.stopped = true
+}
+
+// stopNow models a removal whose run loop has already exited. Tests that are
+// not exercising the asynchronous stop window use this to remain deterministic.
+func (i *fakeInformer) stopNow() {
+	i.requestStop()
+	i.finishStop()
 }
 
 func (i *fakeInformer) numHandlers() int {
