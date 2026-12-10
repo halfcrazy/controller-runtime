@@ -323,7 +323,7 @@ func TestRegisterOnNewInformerWakesOldWaitersAndPromotesState(t *testing.T) {
 		g.Expect(getResult).NotTo(Receive())
 		g.Expect(listResult).NotTo(Receive())
 
-		oldInformer.stop()
+		oldInformer.stopNow()
 		newInformer := newTestInformer()
 		g.Expect(h.Register(ctx, newInformer)).To(Succeed())
 		synctest.Wait()
@@ -352,7 +352,7 @@ func TestRegisterOnNewInformerReplaysInitialListAndKeepsPendingDelete(t *testing
 		g.Expect(h.Register(ctx, oldInformer)).To(Succeed())
 		h.AddPendingDelete(key, "uid-1")
 
-		oldInformer.stop()
+		oldInformer.stopNow()
 		newInformer := newTestInformer()
 		newInformer.syncImmediately = false
 		newInformer.initialObjects = []cacheapi.Object{configMap(key, "uid-1", "1")}
@@ -423,7 +423,7 @@ func TestMinimumRVSetDuringRegistrationWaitsForInformerEvent(t *testing.T) {
 		h := NewHandler(logr.Discard())
 		oldInformer := newTestInformer()
 		g.Expect(h.Register(ctx, oldInformer)).To(Succeed())
-		oldInformer.stop()
+		oldInformer.stopNow()
 
 		newInformer := newTestInformer()
 		getInformerStarted := make(chan struct{})
@@ -469,7 +469,7 @@ func TestPendingDeleteAddedDuringRegistrationIsResolvedByInitialList(t *testing.
 		h := NewHandler(logr.Discard())
 		oldInformer := newTestInformer()
 		g.Expect(h.Register(ctx, oldInformer)).To(Succeed())
-		oldInformer.stop()
+		oldInformer.stopNow()
 
 		newInformer := newTestInformer()
 		newInformer.syncImmediately = false
@@ -516,7 +516,7 @@ func TestOldGenerationInitialAddCannotPopulateNewInitialUIDs(t *testing.T) {
 		}()
 		<-obj.entered
 
-		oldInformer.stop()
+		oldInformer.stopNow()
 		newInformer := newTestInformer()
 		newInformer.syncImmediately = false
 		registerResult := make(chan error, 1)
@@ -566,7 +566,7 @@ func TestLateOldGenerationDeleteCannotRemoveNewPendingDelete(t *testing.T) {
 		go oldInformer.dispatchDelete(obj)
 		<-obj.entered
 
-		oldInformer.stop()
+		oldInformer.stopNow()
 		newInformer := newTestInformer()
 		g.Expect(h.Register(ctx, newInformer)).To(Succeed())
 		h.AddPendingDelete(key, "uid-1")
@@ -602,7 +602,7 @@ func TestLateOldGenerationUpdateMayAdvanceObservedRV(t *testing.T) {
 		go oldInformer.dispatchUpdate(obj)
 		<-obj.entered
 
-		oldInformer.stop()
+		oldInformer.stopNow()
 		newInformer := newTestInformer()
 		g.Expect(h.Register(ctx, newInformer)).To(Succeed())
 
@@ -636,7 +636,12 @@ func TestWaitForGetReturnsInformerResetWhenInformerStops(t *testing.T) {
 
 		// RemoveInformer closes the informer's stop channel, but IsStopped only
 		// becomes true once its Run returns. There is no event in this case.
-		informer.stop()
+		informer.requestStop()
+		time.Sleep(informerStopCheckInterval)
+		synctest.Wait()
+		g.Expect(result).NotTo(Receive(), "a requested stop must not reset the waiter before IsStopped is true")
+
+		informer.finishStop()
 		time.Sleep(informerStopCheckInterval)
 		synctest.Wait()
 		g.Expect(result).To(Receive(MatchError(ErrInformerReset)))
@@ -661,7 +666,12 @@ func TestWaitForGetReturnsInformerResetWhenInformerStopsWithPendingDelete(t *tes
 		synctest.Wait()
 		g.Expect(result).NotTo(Receive())
 
-		informer.stop()
+		informer.requestStop()
+		time.Sleep(informerStopCheckInterval)
+		synctest.Wait()
+		g.Expect(result).NotTo(Receive(), "a requested stop must not reset the pending-delete waiter before IsStopped is true")
+
+		informer.finishStop()
 		time.Sleep(informerStopCheckInterval)
 		synctest.Wait()
 		g.Expect(result).To(Receive(MatchError(ErrInformerReset)))
@@ -676,7 +686,7 @@ func TestRegisterReturnsErrorForStoppedInformer(t *testing.T) {
 		defer cancel()
 
 		informer := newTestInformer()
-		informer.stop()
+		informer.stopNow()
 		err := NewHandler(logr.Discard()).Register(ctx, informer)
 		g.Expect(err).To(HaveOccurred())
 		g.Expect(errors.Is(err, ErrInformerReset)).To(BeTrue())
@@ -747,6 +757,7 @@ type testInformer struct {
 	handlers        []toolscache.ResourceEventHandler
 	registration    *testRegistration
 	initialObjects  []cacheapi.Object
+	stopRequested   bool
 	stopped         bool
 	syncImmediately bool
 }
@@ -782,10 +793,23 @@ func (i *testInformer) IsStopped() bool {
 	return i.stopped
 }
 
-func (i *testInformer) stop() {
+func (i *testInformer) requestStop() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.stopRequested = true
+}
+
+func (i *testInformer) finishStop() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	i.stopped = true
+}
+
+// stopNow models a removal whose run loop has already exited. Tests that are
+// not exercising the asynchronous stop window use this to remain deterministic.
+func (i *testInformer) stopNow() {
+	i.requestStop()
+	i.finishStop()
 }
 
 func (i *testInformer) sync() {
