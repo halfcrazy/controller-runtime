@@ -18,11 +18,13 @@ package consistencyhandler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,14 +33,32 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache/cacheapi"
 )
 
+// ErrInformerReset is returned by waiters when the informer they were waiting
+// on was replaced. Callers must retry against the newly registered informer.
+var ErrInformerReset = errors.New("consistency handler informer was replaced")
+
+// shortcut: cacheapi.Informer has no stop notification, so waiters poll
+// IsStopped at this interval. Upgrade to a stop notification if cacheapi gains
+// one, or if this detection latency is too high. The timer only exists while a
+// waiter is actually blocked.
+const informerStopCheckInterval = 100 * time.Millisecond
+
+// maxInformerRegistrationAttempts bounds retries when an informer is removed
+// repeatedly while it is being registered. Without a bound, a stopped cache
+// that keeps handing out stopped informers would spin forever.
+const maxInformerRegistrationAttempts = 3
+
 func NewHandler(log logr.Logger) *ConsistencyHandler {
 	return &ConsistencyHandler{
-		rvBroadCaster:             &broadcaster{},
-		pendingDeletesBroadcaster: &broadcaster{},
-		pendingDeletes:            make(map[types.NamespacedName]sets.Set[types.UID]),
-		minimumRVs:                make(map[types.NamespacedName]int64),
-		log:                       log,
-		triggerCleanup:            make(chan struct{}, 1),
+		rvBroadCaster:                 &broadcaster{},
+		pendingDeletesBroadcaster:     &broadcaster{},
+		pendingDeletes:                make(map[types.NamespacedName]sets.Set[types.UID]),
+		minimumRVs:                    make(map[types.NamespacedName]int64),
+		preRegistrationMinimumRVs:     make(map[types.NamespacedName]int64),
+		preRegistrationPendingDeletes: make(map[types.NamespacedName]sets.Set[types.UID]),
+		initialObjectUIDs:             sets.Set[types.UID]{},
+		log:                           log,
+		triggerCleanup:                make(chan struct{}, 1),
 	}
 }
 
@@ -58,7 +78,28 @@ type ConsistencyHandler struct {
 
 	registerLock sync.RWMutex
 	registered   bool
-	registration *cache.ResourceEventHandlerRegistration
+	informer     cacheapi.Informer
+
+	// generation identifies the informer currently bound to this handler. It is
+	// incremented whenever the old informer is replaced so waiters on the old
+	// informer can stop waiting instead of blocking forever.
+	generation atomic.Uint64
+	// registering is true while a new informer is being registered. Pending
+	// deletes added during this window are validated against the new informer's
+	// initial list. It is guarded by pendingDeletesLock together with the
+	// preRegistration fields below.
+	registering atomic.Bool
+
+	// The following fields are populated while a new informer is being
+	// registered. They are guarded by the corresponding map's lock.
+	// preRegistrationMinimumRVs are known to be covered by the new informer's
+	// initial list, because they were recorded before we requested that list.
+	preRegistrationMinimumRVs map[types.NamespacedName]int64
+	// preRegistrationPendingDeletes are pending deletes that may be resolved by
+	// the new informer's initial list. A delete is resolved if its UID is not
+	// among initialObjectUIDs.
+	preRegistrationPendingDeletes map[types.NamespacedName]sets.Set[types.UID]
+	initialObjectUIDs             sets.Set[types.UID]
 
 	log logr.Logger
 
@@ -74,26 +115,137 @@ func (h *ConsistencyHandler) Registered() bool {
 	return h.registered
 }
 
+// Register registers the handler on informer. If the handler is already
+// registered on informer, Register returns without doing anything.
 func (h *ConsistencyHandler) Register(ctx context.Context, informer cacheapi.Informer) error {
+	return h.ensureRegistered(ctx, func() (cacheapi.Informer, error) {
+		return informer, nil
+	}, informer)
+}
+
+// EnsureRegistered makes sure the handler is registered on an active informer.
+// getInformer is only called if a (new) registration is necessary. It is
+// invoked before the informer's initial list is requested, which allows
+// treating all minimum RVs recorded before this point as observed by the
+// informer's initial list once the handler has synced.
+func (h *ConsistencyHandler) EnsureRegistered(ctx context.Context, getInformer func() (cacheapi.Informer, error)) error {
+	return h.ensureRegistered(ctx, getInformer, nil)
+}
+
+func (h *ConsistencyHandler) ensureRegistered(
+	ctx context.Context,
+	getInformer func() (cacheapi.Informer, error),
+	expectedInformer cacheapi.Informer,
+) error {
 	h.registerLock.Lock()
 	defer h.registerLock.Unlock()
 
-	// Check again in case it got registered while we waited for the lock
-	if h.registered {
-		return nil
-	}
+	for attempt := 0; ; attempt++ {
+		if attempt == maxInformerRegistrationAttempts {
+			return fmt.Errorf("failed to register consistency handler after %d attempts", attempt)
+		}
+		if h.registered && h.informer != nil && !h.informer.IsStopped() &&
+			(expectedInformer == nil || h.informer == expectedInformer) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
-	if h.registration != nil {
-		return h.waitForHandlerSyncLocked(ctx, *h.registration)
-	}
+		h.beginInformerGenerationLocked()
 
-	registration, err := informer.AddEventHandler(h)
-	if err != nil {
-		return fmt.Errorf("failed to add consistency handler to informer: %w", err)
-	}
-	h.registration = &registration
+		informer, err := getInformer()
+		if err != nil {
+			return err
+		}
+		// The cache can hand out an informer that was removed concurrently.
+		// Do not retry in a tight loop here: a stopped cache may keep returning
+		// stopped informers indefinitely.
+		if informer.IsStopped() {
+			return fmt.Errorf("failed to get a running informer: %w", ErrInformerReset)
+		}
 
-	return h.waitForHandlerSyncLocked(ctx, registration)
+		registration, err := informer.AddEventHandler(&generationEventHandler{
+			handler:    h,
+			generation: h.generation.Load(),
+		})
+		if err != nil {
+			if informer.IsStopped() {
+				return fmt.Errorf("failed to add consistency handler to stopped informer: %w", ErrInformerReset)
+			}
+			return fmt.Errorf("failed to add consistency handler to informer: %w", err)
+		}
+
+		h.informer = informer
+		if err := h.waitForHandlerSyncLocked(ctx, registration); err != nil {
+			return err
+		}
+		h.finishInformerGenerationLocked()
+
+		if !informer.IsStopped() {
+			return nil
+		}
+	}
+}
+
+func (h *ConsistencyHandler) beginInformerGenerationLocked() {
+	h.registered = false
+	h.informer = nil
+	h.generation.Add(1)
+
+	// Wake waiters on the previous informer. Their generation check turns
+	// this into an explicit ErrInformerReset instead of a permanent wait.
+	h.rvBroadCaster.broadcast()
+	h.pendingDeletesBroadcaster.broadcast()
+
+	h.minimumRVsLock.Lock()
+	h.preRegistrationMinimumRVs = maps.Clone(h.minimumRVs)
+	h.minimumRVsLock.Unlock()
+
+	h.pendingDeletesLock.Lock()
+	h.preRegistrationPendingDeletes = make(map[types.NamespacedName]sets.Set[types.UID], len(h.pendingDeletes))
+	for key, uids := range h.pendingDeletes {
+		h.preRegistrationPendingDeletes[key] = uids.Clone()
+	}
+	h.initialObjectUIDs = sets.Set[types.UID]{}
+	h.registering.Store(true)
+	h.pendingDeletesLock.Unlock()
+}
+
+func (h *ConsistencyHandler) finishInformerGenerationLocked() {
+	h.minimumRVsLock.Lock()
+	var rvFloor int64
+	for key, rv := range h.preRegistrationMinimumRVs {
+		if rv > rvFloor {
+			rvFloor = rv
+		}
+		// The new informer's list was requested after these RVs were
+		// recorded, so they are covered even if no object event arrives.
+		if current, ok := h.minimumRVs[key]; ok && current <= rv {
+			delete(h.minimumRVs, key)
+		}
+	}
+	h.raiseObservedRV(rvFloor)
+	h.preRegistrationMinimumRVs = make(map[types.NamespacedName]int64)
+	h.minimumRVsLock.Unlock()
+	h.rvBroadCaster.broadcast()
+
+	h.pendingDeletesLock.Lock()
+	for key, uids := range h.preRegistrationPendingDeletes {
+		for uid := range uids {
+			// If the object is in the informer's initial list it may still be
+			// terminating, so the pending delete must remain. If it is absent,
+			// the delete completed before the list snapshot.
+			if !h.initialObjectUIDs.Has(uid) {
+				h.removePendingDeleteLocked(key, uid)
+			}
+		}
+	}
+	h.preRegistrationPendingDeletes = make(map[types.NamespacedName]sets.Set[types.UID])
+	h.initialObjectUIDs = sets.Set[types.UID]{}
+	h.registering.Store(false)
+	h.pendingDeletesLock.Unlock()
+	h.pendingDeletesBroadcaster.broadcast()
 }
 
 func (h *ConsistencyHandler) waitForHandlerSyncLocked(ctx context.Context, registration cache.ResourceEventHandlerRegistration) error {
@@ -148,15 +300,27 @@ func (h *ConsistencyHandler) AddPendingDelete(key types.NamespacedName, uid type
 
 	if h.pendingDeletes[key] == nil {
 		h.pendingDeletes[key] = sets.New(uid)
-		return
+	} else {
+		h.pendingDeletes[key].Insert(uid)
 	}
-	h.pendingDeletes[key].Insert(uid)
+
+	if h.registering.Load() {
+		if h.preRegistrationPendingDeletes[key] == nil {
+			h.preRegistrationPendingDeletes[key] = sets.New(uid)
+			return
+		}
+		h.preRegistrationPendingDeletes[key].Insert(uid)
+	}
 }
 
 func (h *ConsistencyHandler) RemovePendingDelete(key types.NamespacedName, uid types.UID) {
 	h.pendingDeletesLock.Lock()
 	defer h.pendingDeletesLock.Unlock()
 
+	h.removePendingDeleteLocked(key, uid)
+}
+
+func (h *ConsistencyHandler) removePendingDeleteLocked(key types.NamespacedName, uid types.UID) {
 	if h.pendingDeletes[key] != nil {
 		h.pendingDeletes[key].Delete(uid)
 		if len(h.pendingDeletes[key]) == 0 {
@@ -164,9 +328,17 @@ func (h *ConsistencyHandler) RemovePendingDelete(key types.NamespacedName, uid t
 		}
 		h.pendingDeletesBroadcaster.broadcast()
 	}
+	if uids := h.preRegistrationPendingDeletes[key]; uids != nil {
+		uids.Delete(uid)
+		if len(uids) == 0 {
+			delete(h.preRegistrationPendingDeletes, key)
+		}
+	}
 }
 
 func (h *ConsistencyHandler) WaitForList(ctx context.Context) error {
+	generation := h.generation.Load()
+
 	// snapshot deletes before waiting for the RV so we don't end up including
 	// deletes that came in while we waited.
 	h.pendingDeletesLock.RLock()
@@ -176,44 +348,64 @@ func (h *ConsistencyHandler) WaitForList(ctx context.Context) error {
 	}
 	h.pendingDeletesLock.RUnlock()
 
-	if err := h.waitForRV(ctx, h.getMinimumRVForGVK()); err != nil {
+	if err := h.waitForRV(ctx, generation, h.getMinimumRVForGVK()); err != nil {
 		return err
 	}
 
-	return h.waitDeletes(ctx, pendingDeletes)
+	return h.waitDeletes(ctx, generation, pendingDeletes)
 }
 
 func (h *ConsistencyHandler) WaitForGet(ctx context.Context, key types.NamespacedName) error {
+	generation := h.generation.Load()
+
 	// snapshot deletes before waiting for the RV so we don't end up including
 	// deletes that came in while we waited.
 	h.pendingDeletesLock.RLock()
 	pendingDeletes := maps.Clone(h.pendingDeletes[key])
 	h.pendingDeletesLock.RUnlock()
 
-	if err := h.waitForRV(ctx, h.getMinimumRVForKey(key)); err != nil {
+	if err := h.waitForRV(ctx, generation, h.getMinimumRVForKey(key)); err != nil {
 		return err
 	}
 
-	return h.waitDeletes(ctx, pendingDeletes)
+	return h.waitDeletes(ctx, generation, pendingDeletes)
 }
 
-func (h *ConsistencyHandler) waitDeletes(ctx context.Context, uids sets.Set[types.UID]) error {
+func (h *ConsistencyHandler) waitDeletes(ctx context.Context, generation uint64, uids sets.Set[types.UID]) error {
 	if len(uids) == 0 {
-		return nil
+		return h.checkGeneration(generation)
 	}
 
+	var stopCheck *time.Ticker
+	defer func() {
+		if stopCheck != nil {
+			stopCheck.Stop()
+		}
+	}()
+
 	for {
+		if err := h.checkGeneration(generation); err != nil {
+			return err
+		}
+
 		// must store the chan before checking the deletes to guarantee that even if the deletes
 		// get  updated after our check and before the select, we still get an event.
 		updatedChan := h.pendingDeletesBroadcaster.getWaitChan()
 		done := h.allDeleted(uids)
 		if done {
-			return nil
+			return h.checkGeneration(generation)
+		}
+		if stopCheck == nil {
+			stopCheck = time.NewTicker(informerStopCheckInterval)
 		}
 
 		select {
 		case <-updatedChan:
 			continue
+		case <-stopCheck.C:
+			if h.currentInformerStopped() {
+				return ErrInformerReset
+			}
 		case <-ctx.Done():
 			return fmt.Errorf("failed waiting to observe deletes for uids %v: %w", sets.List(uids), ctx.Err())
 		}
@@ -235,21 +427,63 @@ func (h *ConsistencyHandler) allDeleted(uids sets.Set[types.UID]) bool {
 	return true
 }
 
-func (h *ConsistencyHandler) observeDeletion(obj cacheapi.Object) {
-	h.RemovePendingDelete(types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}, obj.GetUID())
+func (h *ConsistencyHandler) observeDeletion(generation uint64, obj cacheapi.Object) {
+	key := types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}
+	uid := obj.GetUID()
+
+	// Checking the generation again under the lock prevents an event from the
+	// replaced informer from deleting a pending delete of the current generation.
+	h.pendingDeletesLock.Lock()
+	defer h.pendingDeletesLock.Unlock()
+	if h.checkGeneration(generation) != nil {
+		return
+	}
+	h.removePendingDeleteLocked(key, uid)
 }
 
-func (h *ConsistencyHandler) waitForRV(ctx context.Context, rv int64) error {
+func (h *ConsistencyHandler) checkGeneration(generation uint64) error {
+	if h.generation.Load() != generation {
+		return ErrInformerReset
+	}
+	return nil
+}
+
+func (h *ConsistencyHandler) currentInformerStopped() bool {
+	h.registerLock.RLock()
+	defer h.registerLock.RUnlock()
+	return h.informer != nil && h.informer.IsStopped()
+}
+
+func (h *ConsistencyHandler) waitForRV(ctx context.Context, generation uint64, rv int64) error {
+	var stopCheck *time.Ticker
+	defer func() {
+		if stopCheck != nil {
+			stopCheck.Stop()
+		}
+	}()
+
 	for {
+		if err := h.checkGeneration(generation); err != nil {
+			return err
+		}
+
 		// must store the chan before checking the RV to guarantee that even if the RV
 		// gets updated after our check and before the select, we still get an event.
 		updatedChan := h.rvBroadCaster.getWaitChan()
 		if h.observedRV.Load() >= rv {
-			return nil
+			return h.checkGeneration(generation)
 		}
+		if stopCheck == nil {
+			stopCheck = time.NewTicker(informerStopCheckInterval)
+		}
+
 		select {
 		case <-updatedChan:
 			continue
+		case <-stopCheck.C:
+			if h.currentInformerStopped() {
+				return ErrInformerReset
+			}
 		case <-ctx.Done():
 			return fmt.Errorf("failed waiting to observe resource version %d: %w", rv, ctx.Err())
 		}
@@ -257,21 +491,20 @@ func (h *ConsistencyHandler) waitForRV(ctx context.Context, rv int64) error {
 }
 
 func (h *ConsistencyHandler) observeResourceVersion(rv string) {
+	// This is intentionally not generation-bound. A late event from a replaced
+	// informer was received before the replacement informer's LIST was requested.
+	// Its resourceVersion was therefore assigned before that snapshot, and etcd
+	// resource versions are monotonically increasing, so the snapshot is at least
+	// as new as this event. Advancing observedRV with it cannot make a new
+	// generation waiter observe a stale cache.
 	parsed, err := strconv.ParseInt(rv, 10, 64)
 	if err != nil {
 		h.log.Error(err, "Failed to parse resource version as int64", "resourceVersion", rv)
 		return
 	}
 
-	for {
-		current := h.observedRV.Load()
-		if parsed <= current {
-			return
-		}
-
-		if h.observedRV.CompareAndSwap(current, parsed) {
-			break
-		}
+	if !h.raiseObservedRV(parsed) {
+		return
 	}
 
 	h.rvBroadCaster.broadcast()
@@ -284,25 +517,112 @@ func (h *ConsistencyHandler) observeResourceVersion(rv string) {
 	}
 }
 
-func (h *ConsistencyHandler) OnAdd(raw any, _ bool) {
+func (h *ConsistencyHandler) raiseObservedRV(rv int64) bool {
+	for {
+		current := h.observedRV.Load()
+		if rv <= current {
+			return false
+		}
+
+		if h.observedRV.CompareAndSwap(current, rv) {
+			return true
+		}
+	}
+}
+
+type generationEventHandler struct {
+	handler    *ConsistencyHandler
+	generation uint64
+}
+
+var _ cache.ResourceEventHandler = &generationEventHandler{}
+
+func (e *generationEventHandler) OnAdd(obj any, isInInitialList bool) {
+	e.handler.onAdd(e.generation, obj, isInInitialList)
+}
+
+func (e *generationEventHandler) OnUpdate(oldObj, newObj any) {
+	e.handler.onUpdate(e.generation, oldObj, newObj)
+}
+
+func (e *generationEventHandler) OnDelete(obj any) {
+	e.handler.onDelete(e.generation, obj)
+}
+
+func (h *ConsistencyHandler) OnAdd(raw any, isInInitialList bool) {
+	h.onAdd(h.generation.Load(), raw, isInInitialList)
+}
+
+func (h *ConsistencyHandler) onAdd(generation uint64, raw any, isInInitialList bool) {
+	if h.checkGeneration(generation) != nil {
+		return
+	}
+
 	obj, ok := raw.(cacheapi.Object)
 	if !ok {
 		h.log.Error(nil, "OnAdd received object that is not a cacheapi.Object", "object", raw)
 		return
 	}
-	go func() { h.observeResourceVersion(obj.GetResourceVersion()) }()
+
+	if isInInitialList {
+		if uid := obj.GetUID(); uid != "" {
+			h.recordInitialObjectUID(generation, uid)
+		}
+	}
+
+	go func() {
+		if h.checkGeneration(generation) != nil {
+			return
+		}
+		h.observeResourceVersion(obj.GetResourceVersion())
+	}()
 }
 
-func (h *ConsistencyHandler) OnUpdate(_, newObj any) {
+func (h *ConsistencyHandler) recordInitialObjectUID(generation uint64, uid types.UID) {
+	h.pendingDeletesLock.Lock()
+	defer h.pendingDeletesLock.Unlock()
+	// The generation must be checked under the same lock that protects
+	// initialObjectUIDs. Otherwise a reset can clear the set and this delayed
+	// old-generation event can insert a UID that never existed in the new
+	// informer's initial list.
+	if h.checkGeneration(generation) != nil {
+		return
+	}
+	h.initialObjectUIDs.Insert(uid)
+}
+
+func (h *ConsistencyHandler) OnUpdate(oldObj, newObj any) {
+	h.onUpdate(h.generation.Load(), oldObj, newObj)
+}
+
+func (h *ConsistencyHandler) onUpdate(generation uint64, _, newObj any) {
+	if h.checkGeneration(generation) != nil {
+		return
+	}
+
 	obj, ok := newObj.(cacheapi.Object)
 	if !ok {
 		h.log.Error(nil, "OnUpdate received object that is not a cacheapi.Object", "object", newObj)
 		return
 	}
-	go func() { h.observeResourceVersion(obj.GetResourceVersion()) }()
+
+	go func() {
+		if h.checkGeneration(generation) != nil {
+			return
+		}
+		h.observeResourceVersion(obj.GetResourceVersion())
+	}()
 }
 
 func (h *ConsistencyHandler) OnDelete(raw any) {
+	h.onDelete(h.generation.Load(), raw)
+}
+
+func (h *ConsistencyHandler) onDelete(generation uint64, raw any) {
+	if h.checkGeneration(generation) != nil {
+		return
+	}
+
 	var obj cacheapi.Object
 	switch t := raw.(type) {
 	case cacheapi.Object:
@@ -313,8 +633,19 @@ func (h *ConsistencyHandler) OnDelete(raw any) {
 		h.log.Error(nil, "OnDelete received object that is not a cacheapi.Object or toolscache.DeletedFinalStateUnknown", "object", raw)
 		return
 	}
-	go func() { h.observeResourceVersion(obj.GetResourceVersion()) }()
-	go func() { h.observeDeletion(obj) }()
+
+	go func() {
+		if h.checkGeneration(generation) != nil {
+			return
+		}
+		h.observeResourceVersion(obj.GetResourceVersion())
+	}()
+	go func() {
+		if h.checkGeneration(generation) != nil {
+			return
+		}
+		h.observeDeletion(generation, obj)
+	}()
 }
 
 // broadcaster wakes arbitrarily many waiters on broadcast().

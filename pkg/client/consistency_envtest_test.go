@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -88,9 +89,10 @@ var _ = Describe("ConsistentClient", func() {
 	for _, repr := range representations {
 		Context(repr.name, func() {
 			var (
-				cl     client.Client
-				ctx    context.Context
-				cancel context.CancelFunc
+				cl            client.Client
+				informerCache cache.Cache
+				ctx           context.Context
+				cancel        context.CancelFunc
 			)
 
 			BeforeEach(func(specCtx SpecContext) {
@@ -100,6 +102,7 @@ var _ = Describe("ConsistentClient", func() {
 
 				c, err := cache.New(cfg, cache.Options{Scheme: kscheme.Scheme})
 				Expect(err).NotTo(HaveOccurred())
+				informerCache = c
 
 				// Set up informers for types used through the consistent client.
 				_, err = c.GetInformer(ctx, repr.newObject())
@@ -274,6 +277,61 @@ var _ = Describe("ConsistentClient", func() {
 					Expect(cl.Get(ctx, client.ObjectKeyFromObject(cm), afterDelete)).To(Succeed())
 					Expect(afterDelete.GetDeletionTimestamp()).NotTo(BeNil(), "should have a deletion timestamp")
 				})
+			})
+
+			It("recovers immediately after RemoveInformer", func() {
+				// RemoveInformer only closes the stop channel and deletes the map
+				// entry. The sharedIndexInformer's IsStopped only becomes true once
+				// Run returns, so this deliberately races handler registration
+				// against that asynchronous stop.
+				const iterations = 20
+				for i := range iterations {
+					By(fmt.Sprintf("create/get iteration %d", i))
+					cm := newConfigMap("default")
+					DeferCleanup(func(ctx context.Context) {
+						Expect(client.IgnoreNotFound(cl.Delete(ctx, cm, client.DisableReadYourWritesConsistency))).To(Succeed())
+					})
+					Expect(informerCache.RemoveInformer(ctx, repr.newObject())).To(Succeed())
+					Expect(cl.Create(ctx, cm)).To(Succeed())
+
+					readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+					got := repr.newObject()
+					Expect(cl.Get(readCtx, client.ObjectKeyFromObject(cm), got)).To(Succeed())
+					Expect(got.GetName()).To(Equal(cm.GetName()))
+
+					list := repr.newList()
+					Expect(cl.List(readCtx, list, client.InNamespace(cm.GetNamespace()))).To(Succeed())
+					items, err := apimeta.ExtractList(list)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(items).To(ContainElement(WithTransform(func(obj runtime.Object) string {
+						return obj.(client.Object).GetName()
+					}, Equal(cm.GetName()))))
+					readCancel()
+				}
+
+				for i := range iterations {
+					By(fmt.Sprintf("delete/get iteration %d", i))
+					cm := newConfigMap("default")
+					Expect(cl.Create(ctx, cm)).To(Succeed())
+					DeferCleanup(func(ctx context.Context) {
+						Expect(client.IgnoreNotFound(cl.Delete(ctx, cm, client.DisableReadYourWritesConsistency))).To(Succeed())
+					})
+					Expect(informerCache.RemoveInformer(ctx, repr.newObject())).To(Succeed())
+
+					deleteCtx, deleteCancel := context.WithTimeout(ctx, 2*time.Second)
+					Expect(cl.Delete(deleteCtx, cm)).To(Succeed())
+					err := cl.Get(deleteCtx, client.ObjectKeyFromObject(cm), repr.newObject())
+					Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound after delete, got: %v", err)
+
+					list := repr.newList()
+					Expect(cl.List(deleteCtx, list, client.InNamespace(cm.GetNamespace()))).To(Succeed())
+					items, err := apimeta.ExtractList(list)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(items).NotTo(ContainElement(WithTransform(func(obj runtime.Object) string {
+						return obj.(client.Object).GetName()
+					}, Equal(cm.GetName()))))
+					deleteCancel()
+				}
 			})
 		})
 	}
