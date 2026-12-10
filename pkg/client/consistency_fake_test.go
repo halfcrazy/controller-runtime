@@ -19,6 +19,7 @@ package client_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"testing"
@@ -31,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	appsv1applyconfigurations "k8s.io/client-go/applyconfigurations/apps/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -363,6 +365,180 @@ func TestConsistentFakeClient(t *testing.T) {
 	}
 }
 
+func TestConsistentFakeClientRecoversAfterInformerRemove(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		fc := newFakeCache()
+		c := newConsistentFakeClientWithCache(t, writebarrier.NewWriteBarrier(), fc)
+		synctest.Wait()
+
+		deployment := &appsv1.Deployment{Name: "test", Namespace: "default", UID: "test-uid"}
+		g.Expect(c.Create(t.Context(), deployment)).To(Succeed())
+		writtenRV, err := strconv.ParseInt(deployment.GetResourceVersion(), 10, 64)
+		g.Expect(err).NotTo(HaveOccurred())
+
+		oldInformer := fc.currentInformer()
+		g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		result := &appsv1.Deployment{}
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(deployment), result)).To(Succeed())
+		resultRV, err := strconv.ParseInt(result.GetResourceVersion(), 10, 64)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(resultRV).To(BeNumerically(">=", writtenRV))
+
+		list := &appsv1.DeploymentList{}
+		g.Expect(c.List(ctx, list)).To(Succeed())
+		g.Expect(list.Items).To(HaveLen(1))
+
+		newInformer := fc.currentInformer()
+		g.Expect(newInformer).NotTo(BeIdenticalTo(oldInformer))
+		g.Expect(newInformer.numHandlers()).To(Equal(1), "handler was not registered on the new informer")
+
+		// Let the event that was scheduled for the removed informer expire.
+		time.Sleep(watchDelay)
+	})
+}
+
+func TestConsistentFakeClientRecoversAfterInformerRemoveWithPendingDelete(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		fc := newFakeCache()
+		c := newConsistentFakeClientWithCache(t, writebarrier.NewWriteBarrier(), fc)
+		synctest.Wait()
+
+		deployment := &appsv1.Deployment{Name: "test", Namespace: "default", UID: "test-uid"}
+		g.Expect(c.Create(t.Context(), deployment)).To(Succeed())
+		g.Expect(c.Delete(t.Context(), deployment)).To(Succeed())
+
+		oldInformer := fc.currentInformer()
+		g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		result := &appsv1.Deployment{}
+		err := c.Get(ctx, client.ObjectKeyFromObject(deployment), result)
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected a NotFound error, got %v", err)
+
+		newInformer := fc.currentInformer()
+		g.Expect(newInformer).NotTo(BeIdenticalTo(oldInformer))
+		g.Expect(newInformer.numHandlers()).To(Equal(1), "handler was not registered on the new informer")
+
+		// Let the event that was scheduled for the removed informer expire.
+		time.Sleep(watchDelay)
+	})
+}
+
+func TestConsistentFakeClientRepeatedInformerRemovals(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		fc := newFakeCache()
+		c := newConsistentFakeClientWithCache(t, writebarrier.NewWriteBarrier(), fc)
+		synctest.Wait()
+
+		var deployment *appsv1.Deployment
+		for i := range 3 {
+			deployment = &appsv1.Deployment{
+				Name:      fmt.Sprintf("test-%d", i),
+				Namespace: "default",
+				UID:       types.UID(fmt.Sprintf("test-uid-%d", i)),
+			}
+			g.Expect(c.Create(t.Context(), deployment)).To(Succeed())
+			writtenRV, err := strconv.ParseInt(deployment.GetResourceVersion(), 10, 64)
+			g.Expect(err).NotTo(HaveOccurred())
+
+			oldInformer := fc.currentInformer()
+			g.Expect(fc.RemoveInformer(t.Context(), deployment)).To(Succeed())
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			result := &appsv1.Deployment{}
+			g.Expect(c.Get(ctx, client.ObjectKeyFromObject(deployment), result)).To(Succeed())
+			cancel()
+			resultRV, err := strconv.ParseInt(result.GetResourceVersion(), 10, 64)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(resultRV).To(BeNumerically(">=", writtenRV))
+
+			newInformer := fc.currentInformer()
+			g.Expect(newInformer).NotTo(BeIdenticalTo(oldInformer))
+			g.Expect(newInformer.numHandlers()).To(Equal(1), "handler was not registered on the new informer")
+		}
+
+		// Writes after the last rebuild are delivered by the new informer.
+		deployment.SetLabels(map[string]string{"updated": "true"})
+		g.Expect(c.Update(t.Context(), deployment)).To(Succeed())
+		time.Sleep(watchDelay)
+		synctest.Wait()
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		result := &appsv1.Deployment{}
+		g.Expect(c.Get(ctx, client.ObjectKeyFromObject(deployment), result)).To(Succeed())
+		g.Expect(result.GetLabels()).To(HaveKeyWithValue("updated", "true"))
+	})
+}
+
+func TestConsistentFakeClientConcurrentWriteDuringInformerRegistration(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		g := NewWithT(t)
+		fc := newFakeCache()
+		c := newConsistentFakeClientWithCache(t, writebarrier.NewWriteBarrier(), fc)
+		synctest.Wait()
+
+		first := &appsv1.Deployment{Name: "first", Namespace: "default", UID: "first-uid"}
+		g.Expect(c.Create(t.Context(), first)).To(Succeed())
+		g.Expect(fc.RemoveInformer(t.Context(), first)).To(Succeed())
+
+		getInformerStarted := make(chan struct{})
+		releaseGetInformer := make(chan struct{})
+		var once sync.Once
+		fc.setGetInformerHook(func() {
+			once.Do(func() {
+				close(getInformerStarted)
+				<-releaseGetInformer
+			})
+		})
+
+		readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer readCancel()
+		readResult := make(chan error, 1)
+		go func() {
+			result := &appsv1.Deployment{}
+			readResult <- c.Get(readCtx, client.ObjectKeyFromObject(first), result)
+		}()
+		<-getInformerStarted
+
+		second := &appsv1.Deployment{Name: "second", Namespace: "default", UID: "second-uid"}
+		writeResult := make(chan error, 1)
+		go func() { writeResult <- c.Create(t.Context(), second) }()
+
+		close(releaseGetInformer)
+
+		synctest.Wait()
+		g.Expect(readResult).To(Receive(BeNil()))
+		g.Expect(writeResult).To(Receive(BeNil()))
+		g.Expect(fc.currentInformer().numHandlers()).To(Equal(1))
+
+		// The write happened while the new informer was being registered, so
+		// its event is delivered by that informer.
+		time.Sleep(watchDelay)
+		synctest.Wait()
+
+		readCtx, readCancel = context.WithTimeout(t.Context(), time.Second)
+		defer readCancel()
+		result := &appsv1.Deployment{}
+		g.Expect(c.Get(readCtx, client.ObjectKeyFromObject(second), result)).To(Succeed())
+	})
+}
+
 func TestConsistentFakeClientDisableReadYourWritesConsistency(t *testing.T) {
 	t.Parallel()
 
@@ -533,7 +709,17 @@ func newConsistentFakeClient(
 ) client.Client {
 	t.Helper()
 
-	fc := newFakeCache()
+	return newConsistentFakeClientWithCache(t, barrier, newFakeCache(), initObjects...)
+}
+
+func newConsistentFakeClientWithCache(
+	t *testing.T,
+	barrier writebarrier.WriteBarrier,
+	fc *fakeCache,
+	initObjects ...client.Object,
+) client.Client {
+	t.Helper()
+
 	upstream := fake.NewClientBuilder().
 		WithGlobalResourceVersionCounter().
 		WithObjects(initObjects...).
@@ -577,7 +763,9 @@ func (u *fakeConsistentClientUpstream) DeleteWithResult(ctx context.Context, obj
 type fakeCache struct {
 	cacheapi.Informers
 
-	informer *fakeInformer
+	mu              sync.Mutex
+	informer        *fakeInformer
+	getInformerHook func()
 }
 
 func newFakeCache() *fakeCache {
@@ -587,14 +775,51 @@ func newFakeCache() *fakeCache {
 }
 
 func (c *fakeCache) GetInformer(ctx context.Context, obj cacheapi.Object, opts ...cacheapi.InformerGetOption) (cacheapi.Informer, error) {
+	c.mu.Lock()
+	hook := c.getInformerHook
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.informer == nil || c.informer.IsStopped() {
+		c.informer = &fakeInformer{}
+	}
 	return c.informer, nil
+}
+
+func (c *fakeCache) RemoveInformer(ctx context.Context, obj cacheapi.Object) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.informer != nil {
+		c.informer.stop()
+	}
+	c.informer = nil
+	return nil
+}
+
+func (c *fakeCache) currentInformer() *fakeInformer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.informer
+}
+
+func (c *fakeCache) setGetInformerHook(hook func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.getInformerHook = hook
 }
 
 func (c *fakeCache) interceptorFuncs() interceptor.Funcs {
 	notify := func(event func(h toolscache.ResourceEventHandler)) {
+		// Events are delivered to the informer that existed when the API call
+		// happened, matching a watch whose informer has since been removed.
+		informer := c.currentInformer()
 		go func() {
 			time.Sleep(watchDelay)
-			c.informer.dispatch(event)
+			informer.dispatch(event)
 		}()
 	}
 
@@ -692,18 +917,43 @@ type fakeInformer struct {
 
 	mu       sync.Mutex
 	handlers []toolscache.ResourceEventHandler
+	stopped  bool
 }
 
 func (i *fakeInformer) AddEventHandler(handler toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.stopped {
+		return nil, fmt.Errorf("informer is stopped")
+	}
 	i.handlers = append(i.handlers, handler)
 	return fakeRegistration{}, nil
+}
+
+func (i *fakeInformer) IsStopped() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.stopped
+}
+
+func (i *fakeInformer) stop() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.stopped = true
+}
+
+func (i *fakeInformer) numHandlers() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return len(i.handlers)
 }
 
 func (i *fakeInformer) dispatch(event func(h toolscache.ResourceEventHandler)) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.stopped {
+		return
+	}
 	for _, h := range i.handlers {
 		event(h)
 	}

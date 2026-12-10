@@ -126,17 +126,33 @@ func (c *consistentClient) getConsistencyHandler(
 	obj Object,
 ) (*consistencyhandler.ConsistencyHandler, error) {
 	h := c.consistencyHandlers.getOrCreate(gvkAndRepresentation)
-	if h.Registered() {
-		return h, nil
-	}
-
-	informer, err := c.informers.GetInformer(ctx, obj, cacheapi.BlockUntilSynced(true))
+	err := h.EnsureRegistered(ctx, func() (cacheapi.Informer, error) {
+		informer, err := c.informers.GetInformer(ctx, obj, cacheapi.BlockUntilSynced(true))
+		if err != nil {
+			return nil, fmt.Errorf("failed to get informer for GVK %s: %w", gvkAndRepresentation.gvk, err)
+		}
+		return informer, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get informer for GVK %s: %w", gvkAndRepresentation.gvk, err)
-	}
-
-	if err := h.Register(ctx, informer); err != nil {
 		return nil, fmt.Errorf("failed to register consistency handler on informer for GVK %s: %w", gvkAndRepresentation.gvk, err)
+	}
+	return h, nil
+}
+
+func (c *consistentClient) getConsistencyHandlerForWrite(
+	ctx context.Context,
+	gvkAndRepresentation gvkAndRepresentation,
+	obj Object,
+) (*consistencyhandler.ConsistencyHandler, error) {
+	h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, obj)
+	if err != nil {
+		if !errors.Is(err, consistencyhandler.ErrInformerReset) {
+			return nil, err
+		}
+		// Writes do not wait for informer events. If the cache was stopped, keep
+		// recording RVs on the existing handler; a later read that needs RYOW
+		// still requires a successful re-registration first.
+		return c.consistencyHandlers.getOrCreate(gvkAndRepresentation), nil
 	}
 	return h, nil
 }
@@ -186,12 +202,19 @@ func (c *consistentClient) Get(ctx context.Context, key ObjectKey, obj Object, o
 		return ctx.Err()
 	}
 
-	h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, obj)
-	if err != nil {
-		return err
-	}
-	if err := h.WaitForGet(ctx, key); err != nil {
-		return fmt.Errorf("failed to wait for cache to catch up: %w", err)
+	for {
+		h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, obj)
+		if err != nil {
+			return err
+		}
+		err = h.WaitForGet(ctx, key)
+		if errors.Is(err, consistencyhandler.ErrInformerReset) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to wait for cache to catch up: %w", err)
+		}
+		break
 	}
 
 	waitDuration = time.Since(start)
@@ -256,12 +279,19 @@ func (c *consistentClient) List(ctx context.Context, list ObjectList, opts ...Li
 		obj = asserted
 	}
 
-	h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, obj)
-	if err != nil {
-		return err
-	}
-	if err := h.WaitForList(ctx); err != nil {
-		return fmt.Errorf("failed to wait for cache to catch up: %w", err)
+	for {
+		h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, obj)
+		if err != nil {
+			return err
+		}
+		err = h.WaitForList(ctx)
+		if errors.Is(err, consistencyhandler.ErrInformerReset) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to wait for cache to catch up: %w", err)
+		}
+		break
 	}
 
 	waitDuration = time.Since(start)
@@ -354,7 +384,7 @@ func (c *consistentClient) writeAndRecordRV(ctx context.Context, obj any, disabl
 
 	// We don't technically need an informer since the RV is monotonically increasing, but we want to fail
 	// ASAP if the cache can not be setup.
-	h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, cacheObj)
+	h, err := c.getConsistencyHandlerForWrite(ctx, gvkAndRepresentation, cacheObj)
 	if err != nil {
 		return err
 	}
@@ -412,7 +442,7 @@ func (c *consistentClient) Delete(ctx context.Context, obj Object, opts ...Delet
 	}
 
 	gvkAndRepresentation := gvkAndRepresentation{gvk: gvk, representation: representationIDForObj(obj)}
-	h, err := c.getConsistencyHandler(ctx, gvkAndRepresentation, obj)
+	h, err := c.getConsistencyHandlerForWrite(ctx, gvkAndRepresentation, obj)
 	if err != nil {
 		return err
 	}
